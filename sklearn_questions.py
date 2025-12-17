@@ -58,17 +58,40 @@ from sklearn.model_selection import BaseCrossValidator
 
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils.validation import validate_data
+from sklearn.utils.multiclass import type_of_target
 from sklearn.metrics.pairwise import pairwise_distances
 
 
 class KNearestNeighbors(ClassifierMixin, BaseEstimator):
-    """KNearestNeighbors classifier."""
+    """KNearestNeighbors classifier.
 
-    def __init__(self, n_neighbors=1):  # noqa: D107
+    Parameters
+    ----------
+    n_neighbors : int, default=1
+        Number of neighbors to use for classification.
+
+    Attributes
+    ----------
+    X_ : ndarray of shape (n_samples, n_features)
+        The training input samples.
+    y_ : ndarray of shape (n_samples,)
+        The target values (class labels).
+    classes_ : ndarray of shape (n_classes,)
+        The unique class labels.
+    """
+
+    def __init__(self, n_neighbors=1):
+        """Initialize the KNearestNeighbors classifier.
+
+        Parameters
+        ----------
+        n_neighbors : int, default=1
+            Number of neighbors to use for classification.
+        """
         self.n_neighbors = n_neighbors
 
     def fit(self, X, y):
-        """Fitting function.
+        """Fit the KNearestNeighbors classifier.
 
         Parameters
         ----------
@@ -80,16 +103,25 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         Returns
         -------
         self : instance of KNearestNeighbors
-            The current instance of the classifier
+            The current instance of the classifier.
         """
         X, y = validate_data(self, X, y)
+
+        # Check that target is valid for classification
+        target_type = type_of_target(y)
+        if target_type == 'continuous':
+            raise ValueError(
+                "Unknown label type: continuous. "
+                "Only discrete labels are supported for classification."
+            )
+
         self.X_ = X
         self.y_ = y
         self.classes_ = np.unique(y)
         return self
 
     def predict(self, X):
-        """Predict function.
+        """Predict class labels for samples in X.
 
         Parameters
         ----------
@@ -101,36 +133,35 @@ class KNearestNeighbors(ClassifierMixin, BaseEstimator):
         y : ndarray, shape (n_test_samples,)
             Predicted class labels for each test data sample.
         """
-
         check_is_fitted(self, ['X_', 'y_'])
         X = validate_data(self, X, reset=False)
-
         distances = pairwise_distances(X, self.X_, metric='euclidean')
-
         nearest_indices = np.argsort(distances, axis=1)[:, :self.n_neighbors]
         nearest_labels = self.y_[nearest_indices]
         if self.n_neighbors == 1:
             y_pred = nearest_labels.ravel()
         else:
-            y_pred = np.array([
-                np.bincount(labels).argmax()
-                for labels in nearest_labels
-            ])
-        
+
+            y_pred = np.empty(len(nearest_labels), dtype=self.y_.dtype)
+            for i, labels in enumerate(nearest_labels):
+                # Use unique + counts for all label types
+                unique, counts = np.unique(labels, return_counts=True)
+                y_pred[i] = unique[np.argmax(counts)]
+
         return y_pred
 
     def score(self, X, y):
-        """Calculate the score of the prediction.
+        """Calculate the accuracy score of the prediction.
 
         Parameters
         ----------
         X : ndarray, shape (n_samples, n_features)
             Data to score on.
         y : ndarray, shape (n_samples,)
-            target values.
+            True labels.
 
         Returns
-        ----------
+        -------
         score : float
             Accuracy of the model computed for the (X, y) pairs.
         """
@@ -154,7 +185,14 @@ class MonthlySplit(BaseCrossValidator):
         To use the index as column just set `time_col` to `'index'`.
     """
 
-    def __init__(self, time_col='index'):  # noqa: D107
+    def __init__(self, time_col='index'):
+        """Initialize the MonthlySplit cross-validator.
+
+        Parameters
+        ----------
+        time_col : str, default='index'
+            Column name to use for time-based splitting.
+        """
         self.time_col = time_col
 
     def get_n_splits(self, X, y=None, groups=None):
@@ -176,9 +214,12 @@ class MonthlySplit(BaseCrossValidator):
             The number of splits.
         """
         time_series = self._get_time_series(X)
-        unique_months = time_series.to_period('M').unique()
+
+        unique_months = pd.Series(
+            time_series.dt.to_period('M').unique()
+        ).sort_values()
+
         return len(unique_months) - 1
-        
 
     def split(self, X, y=None, groups=None):
         """Generate indices to split data into training and test set.
@@ -201,33 +242,54 @@ class MonthlySplit(BaseCrossValidator):
             The testing set indices for that split.
         """
         time_series = self._get_time_series(X)
-        periods = time_series.to_period('M')
+
+        periods = time_series.dt.to_period('M')
         unique_periods = sorted(periods.unique())
+
         for i in range(len(unique_periods) - 1):
             train_period = unique_periods[i]
             test_period = unique_periods[i + 1]
+
             idx_train = np.where(periods == train_period)[0]
             idx_test = np.where(periods == test_period)[0]
-            
+
             yield idx_train, idx_test
 
     def _get_time_series(self, X):
-        if not isinstance(X, pd.DataFrame):
-            raise ValueError("X must be a pandas DataFrame")
-        
+        """Extract time series from X based on time_col.
+
+        Parameters
+        ----------
+        X : pandas DataFrame or Series
+            Input data with datetime index or column.
+
+        Returns
+        -------
+        time_series : pandas Series
+            Datetime series used for splitting.
+
+        Raises
+        ------
+        ValueError
+            If the time information is missing or invalid.
+        """
         if self.time_col == 'index':
-            time_series = X.index.to_series()
+            if not hasattr(X, "index"):
+                raise ValueError("X must have index to use time_col='index'")
+            time_series = pd.Series(X.index)
+
         else:
+            if not isinstance(X, pd.DataFrame):
+                raise ValueError(
+                    "X must be a pandas DataFrame when time_col is not 'index'"
+                )
             if self.time_col not in X.columns:
                 raise ValueError(
                     f"Column '{self.time_col}' not found in DataFrame"
                 )
-            time_series = X[self.time_col]
+            time_series = X[self.time_col].reset_index(drop=True)
+
         if not pd.api.types.is_datetime64_any_dtype(time_series):
-            raise ValueError(
-                f"Column '{self.time_col}' must be of datetime type"
-            )
-        
+            raise ValueError("Time information must be datetime-like")
+
         return time_series
-   
-     
